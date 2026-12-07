@@ -7,7 +7,8 @@
  * Protocol-level concerns handled here:
  * - WebSocket lifecycle
  * - Message deduplication
- * - Reaction emoji (⏳ while processing, replaced with ✅ on success or 😭 on failure)
+ * - Reaction emoji (⏳ while processing, 🫡 Get while queued behind another turn,
+ *   replaced with ✅ on success or 😭 on failure)
  * - Reply-to-message threading
  * - Error reporting back to the user
  * - Streaming card updates via Feishu cardkit API (JSON 2.0)
@@ -18,7 +19,14 @@ import type { AgentStreamEvent, RunResponse } from '../../agents/types.js';
 import type { FeishuConfig } from '../../config.js';
 import { contextUsagePercent } from '../../utils/context.js';
 import { logger } from '../../utils/logger.js';
-import type { Gateway, InboundMessage, MessageHandler, ReplyFn, StreamHandler } from '../types.js';
+import type {
+  Gateway,
+  InboundMessage,
+  MessageHandler,
+  MessageHooks,
+  ReplyFn,
+  StreamHandler,
+} from '../types.js';
 import type { BotCredentials, RawMessageEvent } from './client.js';
 import { fetchBotInfo, getEventDispatcher, getHttpClient, getWsClient } from './client.js';
 import { parseMessage } from './receiver.js';
@@ -134,15 +142,25 @@ export class FeishuGateway implements Gateway {
     const client = getHttpClient(creds);
     let botOpenId: string | undefined;
 
-    // Resolve bot open_id in the background (needed for @mention detection in groups)
-    fetchBotInfo(creds).then((info) => {
-      if (info.ok && info.botOpenId) {
-        botOpenId = info.botOpenId;
-        log.info(`Bot open_id: ${botOpenId} (${info.botName ?? 'unknown name'})`);
-      } else {
-        log.warn(`Could not resolve bot open_id: ${info.error ?? 'unknown error'}`);
+    // Resolve bot open_id in the background (needed for @mention detection in groups).
+    // Retries with backoff: at boot (launchd) the network is often not ready yet, and
+    // without an open_id every group @mention is silently dropped.
+    const resolveBotOpenId = async (): Promise<void> => {
+      for (let attempt = 1; !this._stopped; attempt++) {
+        const info = await fetchBotInfo(creds);
+        if (info.ok && info.botOpenId) {
+          botOpenId = info.botOpenId;
+          log.info(`Bot open_id: ${botOpenId} (${info.botName ?? 'unknown name'})`);
+          return;
+        }
+        const delayMs = Math.min(5_000 * 2 ** (attempt - 1), 60_000);
+        log.warn(
+          `Could not resolve bot open_id (attempt ${attempt}): ${info.error ?? 'unknown error'} — retrying in ${delayMs / 1000}s`
+        );
+        await Bun.sleep(delayMs);
       }
-    });
+    };
+    void resolveBotOpenId();
 
     const dispatcher = getEventDispatcher({
       encryptKey: this._config.encryptKey,
@@ -222,10 +240,23 @@ export class FeishuGateway implements Gateway {
     const streamHandler: StreamHandler = (stream) =>
       this._streamingReply(parsed.chatId, stream, parsed.messageId);
 
-    const reactionId = await addReaction(client, parsed.messageId, 'OneSecond');
+    // Reaction reflects the message's lifecycle:
+    //   OneSecond (running) | Get (queued behind an in-flight turn) → DONE / CRY.
+    // Swaps are chained so a fast queued→dequeued flip can't race.
+    let reactionId = await addReaction(client, parsed.messageId, 'OneSecond');
+    let reactionChain: Promise<void> = Promise.resolve();
+    const setReaction = (emoji: string): Promise<void> =>
+      (reactionChain = reactionChain.then(async () => {
+        if (reactionId) await removeReaction(client, parsed.messageId, reactionId);
+        reactionId = await addReaction(client, parsed.messageId, emoji);
+      }));
+    const hooks: MessageHooks = {
+      onQueued: () => setReaction('Get'),
+      onDequeued: () => setReaction('OneSecond'),
+    };
     let succeeded = false;
     try {
-      await this._handler(msg, reply, streamHandler);
+      await this._handler(msg, reply, streamHandler, hooks);
       succeeded = true;
     } catch (err) {
       log.error(`Failed to process message ${parsed.messageId}: ${err}`);
@@ -237,8 +268,7 @@ export class FeishuGateway implements Gateway {
         /* give up */
       }
     } finally {
-      if (reactionId) await removeReaction(client, parsed.messageId, reactionId);
-      await addReaction(client, parsed.messageId, succeeded ? 'DONE' : 'CRY');
+      await setReaction(succeeded ? 'DONE' : 'CRY');
     }
   }
 

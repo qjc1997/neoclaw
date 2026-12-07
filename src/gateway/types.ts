@@ -59,8 +59,23 @@ export type StreamHandler = (stream: AsyncIterable<AgentStreamEvent>) => Promise
 export type MessageHandler = (
   msg: InboundMessage,
   reply: ReplyFn,
-  streamHandler?: StreamHandler
+  streamHandler?: StreamHandler,
+  hooks?: MessageHooks
 ) => Promise<void>;
+
+/**
+ * Optional lifecycle callbacks a gateway can pass to the handler so it can
+ * reflect queue state in its UI (e.g. Feishu reactions).
+ *
+ * The handler's returned promise always settles when the message has actually
+ * been processed — including messages that had to wait behind an in-flight turn.
+ */
+export interface MessageHooks {
+  /** The message was queued behind an in-flight turn for the same conversation. */
+  onQueued?: () => void | Promise<void>;
+  /** A previously queued message is now starting to run. */
+  onDequeued?: () => void | Promise<void>;
+}
 
 // ── Gateway interface ─────────────────────────────────────────
 

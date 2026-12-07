@@ -634,18 +634,33 @@ export async function updateChatName(
   chatId: string,
   name: string
 ): Promise<void> {
-  try {
-    await (
-      client as unknown as {
-        request: (opts: { method: string; url: string; data: object }) => Promise<Record<string, unknown>>;
+  // Non-critical, but failures used to be swallowed silently, which made a
+  // missed rename (e.g. the 💬 reset on /clear) impossible to diagnose.
+  // Log every failure and retry once for transient errors.
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await (
+        client as unknown as {
+          request: (opts: { method: string; url: string; data: object }) => Promise<Record<string, unknown>>;
+        }
+      ).request({
+        method: 'PUT',
+        url: `/open-apis/im/v1/chats/${chatId}`,
+        data: { name },
+      });
+      const code = res?.['code'];
+      if (code === 0 || code === undefined) {
+        log.info(`Chat ${chatId} renamed → "${name}"`);
+        return;
       }
-    ).request({
-      method: 'PUT',
-      url: `/open-apis/im/v1/chats/${chatId}`,
-      data: { name },
-    });
-  } catch {
-    // Non-critical — p2p chats and permission errors are silently ignored
+      log.warn(`Rename chat ${chatId} → "${name}" failed (attempt ${attempt}): code=${code} msg=${res['msg']}`);
+    } catch (err) {
+      const data = (err as { response?: { data?: unknown } })?.response?.data;
+      log.warn(
+        `Rename chat ${chatId} → "${name}" failed (attempt ${attempt}): ${data ? JSON.stringify(data).slice(0, 300) : String(err)}`
+      );
+    }
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
   }
 }
 

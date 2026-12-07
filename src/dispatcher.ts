@@ -17,6 +17,7 @@ import type {
   Gateway,
   InboundMessage,
   MessageHandler,
+  MessageHooks,
   ReplyFn,
   StreamHandler,
 } from './gateway/types.js';
@@ -52,6 +53,12 @@ function extractMutatedFile(name: string, input: unknown): string | null {
 }
 
 // ── English coach helper ──────────────────────────────────────
+
+/** Extract Notion page URLs (notion.so / notion.site / app.notion.com) from text, deduplicated. */
+function _extractNotionUrls(text: string): string[] {
+  const matches = text.match(/https?:\/\/(?:[\w-]+\.)?notion\.(?:so|site|com)\/[^\s<>()\[\]"'，。、）】]+/gi) ?? [];
+  return [...new Set(matches.map((u) => u.replace(/[.,;:!?]+$/, '')))];
+}
 
 /**
  * Strip bot @mention suffixes (e.g. "@_user_1") and sender prefixes
@@ -135,6 +142,10 @@ type PendingMessage = {
   msg: InboundMessage;
   reply: ReplyFn;
   streamHandler?: StreamHandler;
+  hooks?: MessageHooks;
+  /** Settle the queued handler call once this message has actually been processed. */
+  resolve: () => void;
+  reject: (err: unknown) => void;
 };
 
 export class Dispatcher {
@@ -297,7 +308,8 @@ export class Dispatcher {
   readonly handle: MessageHandler = async (
     msg: InboundMessage,
     reply: ReplyFn,
-    streamHandler?: StreamHandler
+    streamHandler?: StreamHandler,
+    hooks?: MessageHooks
   ): Promise<void> => {
     const key = this._conversationKey(msg);
     log.info(`Handling message for conversation key: ${key}`);
@@ -320,33 +332,60 @@ export class Dispatcher {
     const queue = this._getQueue(key);
 
     // Non-blocking check: if a turn is already in-flight for this conversation,
-    // push to the pending queue and return immediately. The in-flight turn will
-    // drain pending messages (in order) before releasing the mutex, ensuring
-    // each gets its own response without any gap between them.
+    // push to the pending queue. The returned promise only settles once this
+    // message has actually been processed, so the gateway doesn't mark it done
+    // while it's still waiting (it gets onQueued/onDequeued to show queue state).
     if (!queue.tryAcquire()) {
-      const pending = this._pendingMessages.get(key) ?? [];
-      pending.push({ msg, reply, streamHandler });
-      this._pendingMessages.set(key, pending);
-      log.info(`Message queued (${pending.length} pending) for "${key}"`);
-      return;
+      return new Promise<void>((resolve, reject) => {
+        const pending = this._pendingMessages.get(key) ?? [];
+        pending.push({ msg, reply, streamHandler, hooks, resolve, reject });
+        this._pendingMessages.set(key, pending);
+        log.info(`Message queued (${pending.length} pending) for "${key}"`);
+        void Promise.resolve()
+          .then(() => hooks?.onQueued?.())
+          .catch((err) => log.warn(`onQueued hook failed: ${err}`));
+      });
     }
 
+    let turnError: unknown;
+    let failed = false;
     try {
       await this._processTurn(msg, reply, streamHandler, key);
+    } catch (err) {
+      failed = true;
+      turnError = err;
+    }
+    // Drain messages that piled up while this turn was in-flight, still holding
+    // the mutex so nothing interleaves. Detached so this message's own handler
+    // call (and its "done" state) isn't held hostage by the queue behind it.
+    void this._drainPending(key, queue);
+    if (failed) throw turnError;
+  };
 
-      // Drain any messages that piled up while this turn was in-flight.
-      // Process them sequentially here, still holding the mutex, so no
-      // unrelated message can interleave between them. Each gets its own
-      // response sent via its own reply/streamHandler.
+  /**
+   * Process queued messages for `key` in order, then release the mutex.
+   * Caller must hold `queue`. Each message's own promise is settled with its
+   * own outcome; one failure doesn't stop the rest of the queue.
+   */
+  private async _drainPending(key: string, queue: Mutex): Promise<void> {
+    try {
       let next: PendingMessage | undefined;
       while ((next = this._shiftPending(key))) {
         log.info(`Draining pending message for "${key}"`);
-        await this._processTurn(next.msg, next.reply, next.streamHandler, key);
+        try {
+          await Promise.resolve(next.hooks?.onDequeued?.()).catch((err) =>
+            log.warn(`onDequeued hook failed: ${err}`)
+          );
+          await this._processTurn(next.msg, next.reply, next.streamHandler, key);
+          next.resolve();
+        } catch (err) {
+          next.reject(err);
+        }
       }
     } finally {
       queue.release();
     }
-  };
+  }
 
   /**
    * Process a single message turn (no mutex — caller must hold the queue).
@@ -549,6 +588,8 @@ export class Dispatcher {
   /**
    * Generate a ≤3-word chat name from a Q&A exchange and rename the group.
    * Uses the summary model (haiku by default) via a single-shot `claude -p` call.
+   * If the question contains Notion links, haiku is allowed to fetch them via
+   * the Notion connector so the name reflects the page, not just the prompt.
    * Runs in the background — never throws to the caller.
    */
   private async _autoRenameChatFromExchange(
@@ -559,26 +600,51 @@ export class Dispatcher {
     const gw = this._gateways.find((g) => g.kind === 'feishu');
     if (!gw?.setChatName) return;
 
+    const notionUrls = _extractNotionUrls(question).slice(0, 2);
     const q = question.slice(0, 400);
-    const a = answer.slice(0, 400);
-    const prompt =
+    const a = answer.slice(0, notionUrls.length ? 1200 : 400);
+    let prompt =
       'Generate a group chat name of no more than 3 words that captures the main topic of this exchange. ' +
       'Use the same language as the conversation (Chinese or English). ' +
-      'Return ONLY the name — no punctuation, no quotes, no explanation.\n\n' +
-      `Q: ${q}\nA: ${a}`;
+      'Return ONLY the name — no punctuation, no quotes, no explanation.\n\n';
+    if (notionUrls.length) {
+      prompt +=
+        'The user asked to read the Notion page(s) below. Use the notion-fetch tool to get each page title ' +
+        '(and skim its content if the title is vague), then base the name primarily on the Notion page topic ' +
+        'combined with what the user wants done with it — not only on the wording of the request. ' +
+        'Keep any work-item ID like [GEN-F-010] out of the name. ' +
+        'If fetching fails, fall back to the URL slug and the exchange below.\n' +
+        notionUrls.map((u) => `- ${u}`).join('\n') +
+        '\n\n';
+    }
+    prompt += `Q: ${q}\nA: ${a}`;
 
-    const result = Bun.spawnSync(['claude', '--model', 'haiku', '-p', prompt], {
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
+    const args = ['claude', '--model', 'haiku', '-p', prompt];
+    if (notionUrls.length) args.push('--allowedTools', 'mcp__claude_ai_Notion__notion-fetch');
 
-    const name = result.stdout.toString().trim().replace(/^["'「」【】]+|["'「」【】]+$/g, '').trim();
-    if (!name) {
-      log.warn('Auto-rename: empty title generated, skipping');
+    // Async spawn: a Notion fetch takes seconds and must not block the event loop.
+    const proc = Bun.spawn(args, { stdout: 'pipe', stderr: 'pipe' });
+    const timer = setTimeout(() => proc.kill(), 90_000);
+    const [stdout, stderr, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]).finally(() => clearTimeout(timer));
+
+    const out = stdout.trim();
+    if (exitCode !== 0 || isBackendErrorText(out)) {
+      log.warn(`Auto-rename: CLI failed (exit ${exitCode}): ${(stderr.trim() || out).slice(0, 200)}`);
+      return;
+    }
+    // Tool-using runs may emit prose before the answer; the name is the last line.
+    const lastLine = out.split('\n').map((l) => l.trim()).filter(Boolean).pop() ?? '';
+    const name = lastLine.replace(/^["'「」【】]+|["'「」【】]+$/g, '').trim();
+    if (!name || name.length > 40) {
+      log.warn(`Auto-rename: unusable title generated, skipping: ${out.slice(0, 100)}`);
       return;
     }
 
-    log.info(`Auto-rename chat ${chatId} → "${name}"`);
+    log.info(`Auto-rename chat ${chatId} → "${name}"${notionUrls.length ? ' (from Notion)' : ''}`);
     await gw.setChatName(chatId, name);
   }
 

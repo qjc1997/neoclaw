@@ -159,6 +159,7 @@ export async function fetchBotInfo(creds: BotCredentials): Promise<BotInfo> {
     info = { ok: false, error: err instanceof Error ? err.message : String(err) };
   }
 
-  _botInfoCache.set(key, { info, cachedAt: Date.now() });
+  // Only cache successes — a transient failure must not stick for the whole TTL.
+  if (info.ok) _botInfoCache.set(key, { info, cachedAt: Date.now() });
   return info;
 }
