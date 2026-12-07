@@ -26,6 +26,10 @@ export class MemoryStore {
 
   constructor(dbPath: string) {
     this.db = new Database(dbPath);
+    // WAL + busy timeout: every agent session opens this DB through its own MCP
+    // server process, so concurrent readers/writers are the normal case.
+    this.db.run('PRAGMA journal_mode = WAL');
+    this.db.run('PRAGMA busy_timeout = 5000');
     this._initSchema();
   }
 
@@ -206,6 +210,13 @@ export class MemoryStore {
 
   /** Rebuild index from markdown files on disk. */
   reindex(memoryDir: string): void {
+    // One transaction for the whole rebuild: per-row autocommit means one fsync
+    // per entry, which on a spinning disk turned a ~350-entry rebuild into ~50s
+    // and made the MCP server miss Claude Code's 30s connect timeout.
+    this.db.transaction(() => this._reindex(memoryDir))();
+  }
+
+  private _reindex(memoryDir: string): void {
     this.db.run('DELETE FROM memory');
 
     const dirMap = {
