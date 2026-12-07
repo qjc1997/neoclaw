@@ -494,6 +494,16 @@ export class NeoClawDaemon {
       }
     }
 
+    // Under systemd (INVOCATION_ID is set for every unit invocation), exit and
+    // let `Restart=always` bring us back. systemd tears down the whole cgroup on
+    // exit, so — like launchd's kickstart — the replacement never inherits an
+    // agent's process tree.
+    if (process.env['INVOCATION_ID']) {
+      log.info('Restarting via systemd: exiting so Restart=always relaunches the unit');
+      this._abort.abort();
+      return;
+    }
+
     this._forkRestart();
   }
 
