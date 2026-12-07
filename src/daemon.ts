@@ -356,6 +356,22 @@ export class NeoClawDaemon {
       log.warn('Wework WebSocket credentials not configured — Wework gateway not started');
     }
 
+    // Register WeChat (iLink Bot) gateway if an account has been logged in via
+    // `bun run src/gateway/weixin/cli-login.ts`. No login → no gateway (skip silently).
+    {
+      const { loadAccount } = await import('./gateway/weixin/accounts.js');
+      if (loadAccount()?.token) {
+        const { WeixinGateway } = await import('./gateway/weixin/gateway.js');
+        const weixin = new WeixinGateway({
+          allowedUserIds: this.config.weixin?.allowedUserIds ?? [],
+        });
+        dispatcher.addGateway(weixin);
+        log.info('WeChat (iLink) gateway registered');
+      } else {
+        log.info('WeChat not logged in — WeChat gateway not started (run weixin cli-login to enable)');
+      }
+    }
+
     // Ensure at least one gateway is configured
     // Only error if both gateways are missing credentials
     if (

@@ -102,6 +102,8 @@ export interface NeoClawConfig {
   feishu: FeishuConfig;
   /** 企业微信配置（可选） */
   wework?: WeworkConfig;
+  /** 微信（个人号 iLink Bot）配置（可选） */
+  weixin?: import('./gateway/weixin/gateway.js').WeixinConfig;
   /** MCP servers to expose to agents. Keyed by server name. */
   mcpServers?: Record<string, McpServerConfig>;
   /** Speech processing configuration (optional). Enables audio transcription and pronunciation assessment. */
@@ -286,6 +288,9 @@ export function loadConfig(): NeoClawConfig {
       websocketUrl: opt('WEWORK_WEBSOCKET_URL', file.wework?.websocketUrl),
       groupAutoReply: arr('WEWORK_GROUP_AUTO_REPLY', file.wework?.groupAutoReply, []),
       owners: arr('WEWORK_OWNERS', file.wework?.owners, []),
+    },
+    weixin: {
+      allowedUserIds: arr('WEIXIN_ALLOWED_USER_IDS', file.weixin?.allowedUserIds, []),
     },
     mcpServers: file.mcpServers ?? {},
     codeReview: file.codeReview,
