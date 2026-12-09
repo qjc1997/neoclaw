@@ -956,6 +956,7 @@ export class Dispatcher {
               '',
               'You can also pass a full model ID, e.g. `claude-opus-4-7` or `claude-sonnet-4-6`.',
               'Or use `ollama:<model>` to route this conversation to a local Ollama model, e.g. `ollama:qwen3:14b`.',
+              'Or use `azure:<deployment>` for the Azure OpenAI backup, e.g. `azure:gpt-6.1-sol` or `azure:gpt-6-astra`.',
               '',
               'Usage: `/model <name|id>` to change, `/model reset` to use default.',
             ].join('\n'),
@@ -967,7 +968,7 @@ export class Dispatcher {
         }
         if (!/^[a-zA-Z0-9][a-zA-Z0-9.:_-]*$/.test(args)) {
           return {
-            text: `Invalid model **${args}**. Use an alias (\`sonnet\`, \`opus\`, \`haiku\`), a full model ID like \`claude-opus-4-7\`, or \`ollama:<model>\` for a local Ollama model.`,
+            text: `Invalid model **${args}**. Use an alias (\`sonnet\`, \`opus\`, \`haiku\`), a full model ID like \`claude-opus-4-7\`, \`ollama:<model>\` for a local Ollama model, or \`azure:<deployment>\` for Azure OpenAI.`,
           };
         }
         await agent.setModel(key, args);

@@ -1021,13 +1021,13 @@ export class ClaudeCodeAgent implements Agent {
 
   // ── Internals ─────────────────────────────────────────────
 
-  private _conversationCwd(conversationId: string, authorId?: string): string | null {
+  private _conversationCwd(conversationId: string, authorId?: string, isAzure = false): string | null {
     if (!this.opts.cwd) return null;
     // Sanitize conversationId for use as a directory name (replace ':' with '_')
     const dirName = conversationId.replace(/:/g, '_');
     const cwd = join(this.opts.cwd, dirName);
     mkdirSync(cwd, { recursive: true });
-    this._prepareWorkspace(cwd, authorId);
+    this._prepareWorkspace(cwd, authorId, isAzure);
     return cwd;
   }
 
@@ -1036,19 +1036,21 @@ export class ClaudeCodeAgent implements Agent {
    * - .mcp.json for MCP server definitions (hot-reloaded from config file)
    * - .claude/skills/<name> symlinks for skill directories (with stale cleanup)
    */
-  private _prepareWorkspace(cwd: string, authorId?: string): void {
-    this._syncMcpServers(cwd, authorId);
+  private _prepareWorkspace(cwd: string, authorId?: string, isAzure = false): void {
+    this._syncMcpServers(cwd, authorId, isAzure);
     this._syncSkills(cwd);
   }
 
   /** Re-read mcpServers from config file on each process start so changes take effect without daemon restart. */
-  private _syncMcpServers(cwd: string, authorId?: string): void {
+  private _syncMcpServers(cwd: string, authorId?: string, isAzure = false): void {
     let mcpServers: Record<string, McpServerConfig> | undefined;
+    let azureMcpServers: Record<string, McpServerConfig> | undefined;
     let feishuConfig: { appId: string; appSecret: string; domain?: string; owners?: string[] } | undefined;
     let claudeUsageConfig: { sessionKey?: string; orgId?: string } | undefined;
     try {
       const freshConfig = loadConfig();
       mcpServers = freshConfig.mcpServers;
+      azureMcpServers = freshConfig.azureMcpServers;
       feishuConfig = freshConfig.feishu;
       claudeUsageConfig = freshConfig.claudeUsage;
     } catch {
@@ -1068,6 +1070,8 @@ export class ClaudeCodeAgent implements Agent {
     const memoryMcpScript = join(import.meta.dir, '..', 'memory', 'mcp-server.ts');
     const allServers: Record<string, McpServerConfig> = {
       ...mcpServers,
+      // Stand-ins for claude.ai connectors, which the CLI disables off-Anthropic.
+      ...(isAzure ? azureMcpServers : {}),
       'neoclaw-memory': {
         type: 'stdio',
         command: 'bun',
@@ -1192,16 +1196,44 @@ export class ClaudeCodeAgent implements Agent {
 
     // `ollama:<model>` prefix routes this conversation to a local Ollama instance.
     // Strip the prefix and point ANTHROPIC_BASE_URL at localhost:11434.
+    //
+    // `azure:<deployment>` routes it through a local Anthropic-compatible gateway
+    // (LiteLLM) that forwards to an Azure OpenAI deployment, e.g. `azure:gpt-6.1-sol`.
+    // Gateway URL/key come from NEOCLAW_AZURE_PROXY_URL / NEOCLAW_AZURE_PROXY_KEY.
     const isOllama = effectiveModel?.startsWith('ollama:');
-    const resolvedModel = isOllama ? effectiveModel!.slice('ollama:'.length) : effectiveModel;
-    const backendUrl = isOllama ? (this.opts.backendUrl ?? 'http://localhost:11434') : this.opts.backendUrl;
-    const backendKey = isOllama ? (this.opts.backendKey ?? 'local') : this.opts.backendKey;
+    const isAzure = effectiveModel?.startsWith('azure:');
+    const resolvedModel = isOllama
+      ? effectiveModel!.slice('ollama:'.length)
+      : isAzure
+        ? effectiveModel!.slice('azure:'.length)
+        : effectiveModel;
+    const backendUrl = isOllama
+      ? (this.opts.backendUrl ?? 'http://localhost:11434')
+      : isAzure
+        ? (process.env['NEOCLAW_AZURE_PROXY_URL'] || 'http://127.0.0.1:11437')
+        : this.opts.backendUrl;
+    const backendKey = isOllama
+      ? (this.opts.backendKey ?? 'local')
+      : isAzure
+        ? (process.env['NEOCLAW_AZURE_PROXY_KEY'] || 'local')
+        : this.opts.backendKey;
+    // The gateway only serves the Azure deployment, so every model alias the CLI
+    // may fall back to internally (haiku for titles, opus/sonnet for subagents)
+    // must point at it too, or those side requests fail.
+    const aliasEnv: Record<string, string> = isAzure && resolvedModel
+      ? {
+          ANTHROPIC_SMALL_FAST_MODEL: resolvedModel,
+          ANTHROPIC_DEFAULT_HAIKU_MODEL: resolvedModel,
+          ANTHROPIC_DEFAULT_SONNET_MODEL: resolvedModel,
+          ANTHROPIC_DEFAULT_OPUS_MODEL: resolvedModel,
+        }
+      : {};
 
     const proc = new ClaudeProcess({
       model: resolvedModel,
       allowedTools: this.opts.allowedTools,
       systemPrompt: this.opts.systemPrompt ?? null,
-      cwd: this._conversationCwd(conversationId, request.authorId),
+      cwd: this._conversationCwd(conversationId, request.authorId, !!isAzure),
       resumeSessionId,
       onUnsolicited: (out) => this._publishUnsolicited(conversationId, chatId, gatewayKind, out),
       // Inject routing context so CLI tools (e.g. neoclaw-cron) know the current chat
@@ -1215,6 +1247,7 @@ export class ClaudeCodeAgent implements Agent {
           ANTHROPIC_BASE_URL: backendUrl,
           ANTHROPIC_API_KEY: backendKey ?? 'local',
         } : {}),
+        ...aliasEnv,
       },
     });
     await proc.start();

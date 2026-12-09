@@ -106,6 +106,13 @@ export interface NeoClawConfig {
   weixin?: import('./gateway/weixin/gateway.js').WeixinConfig;
   /** MCP servers to expose to agents. Keyed by server name. */
   mcpServers?: Record<string, McpServerConfig>;
+  /**
+   * Extra MCP servers loaded ONLY for conversations on an `azure:<deployment>`
+   * model. Routing the CLI to a non-Anthropic backend disables claude.ai
+   * connectors (Notion, Gmail, ...), so stand-ins are declared here — e.g. the
+   * hosted Notion MCP (`claude mcp login` once; the OAuth token is reused).
+   */
+  azureMcpServers?: Record<string, McpServerConfig>;
   /** Speech processing configuration (optional). Enables audio transcription and pronunciation assessment. */
   speech?: import('./speech/types.js').SpeechConfig;
   /** Automatic code review configuration (optional). Runs `claude -p` on the workspace diff after each response. */
@@ -293,6 +300,7 @@ export function loadConfig(): NeoClawConfig {
       allowedUserIds: arr('WEIXIN_ALLOWED_USER_IDS', file.weixin?.allowedUserIds, []),
     },
     mcpServers: file.mcpServers ?? {},
+    azureMcpServers: file.azureMcpServers ?? {},
     codeReview: file.codeReview,
     speech: file.speech,
     workspacesDir: str(
